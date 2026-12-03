@@ -302,10 +302,6 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
                 // Both virtio-block and vhost-user-block share same device type.
                 VirtioDeviceType::Block => {
                     let block = locked_device.as_mut_any().downcast_mut::<Block>().unwrap();
-                    assert!(
-                        !block.is_vhost_user(),
-                        "vhost-user-block does not support snapshotting yet"
-                    );
                     let device_state = block.save();
                     states.block_devices.push(VirtioDeviceState {
                         device_id,
@@ -487,7 +483,7 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
             restore_helper(
                 device,
                 block_state.device_state.is_activated(),
-                false,
+                matches!(block_state.device_state, BlockState::VhostUser(_)),
                 &block_state.device_id,
                 &block_state.transport_state,
                 &block_state.device_info,

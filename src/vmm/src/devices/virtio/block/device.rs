@@ -221,6 +221,24 @@ impl VirtioDevice for Block {
         }
     }
 
+    fn kick(&mut self) {
+        match self {
+            Self::Virtio(b) => b.kick(),
+            Self::VhostUser(b) => {
+                b.restart_ring()
+                    .expect("vhost-user backend failed to restart its ring");
+                // The saved ring may carry the backend's "don't notify me"
+                // hint from while it was polling; a backend that starts on
+                // this ring is not polling, so wake it once.
+                if b.device_state.is_activated() {
+                    b.queue_evts[0]
+                        .write(1)
+                        .expect("kicking vhost-user backend");
+                }
+            }
+        }
+    }
+
     fn prepare_save(&mut self) {
         match self {
             Self::Virtio(b) => b.prepare_save(),
