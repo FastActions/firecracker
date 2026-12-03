@@ -111,6 +111,11 @@ pub trait VhostUserHandleBackend: Sized {
         unimplemented!()
     }
 
+    /// Stops the vring and returns its base offset in the available vring.
+    fn get_vring_base(&self, _queue_index: usize) -> Result<u32, vhost::Error> {
+        unimplemented!()
+    }
+
     /// Set the event file descriptor to signal when buffers are used.
     /// Bits (0-7) of the payload contain the vring index. Bit 8 is the invalid FD flag. This flag
     /// is set when there is no file descriptor in the ancillary data. This signals that polling
@@ -209,6 +214,10 @@ impl VhostUserHandleBackend for Frontend {
     /// Sets the base offset in the available vring.
     fn set_vring_base(&self, queue_index: usize, base: u16) -> Result<(), vhost::Error> {
         <Frontend as VhostBackend>::set_vring_base(self, queue_index, base)
+    }
+
+    fn get_vring_base(&self, queue_index: usize) -> Result<u32, vhost::Error> {
+        <Frontend as VhostBackend>::get_vring_base(self, queue_index)
     }
 
     /// Set the event file descriptor to signal when buffers are used.
@@ -399,6 +408,7 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         mem: &GuestMemoryMmap,
         queues: &[(usize, &Queue, &EventFd)],
         interrupt: Arc<dyn VirtioInterrupt>,
+        from_saved_base: bool,
     ) -> Result<(), VhostUserError> {
         // Provide the memory table to the backend.
         self.update_mem_table(mem)?;
@@ -434,7 +444,14 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
                 .set_vring_addr(*queue_index, &config_data)
                 .map_err(VhostUserError::VhostUserSetVringAddr)?;
             self.vu
-                .set_vring_base(*queue_index, queue.avail_ring_idx_get())
+                .set_vring_base(
+                    *queue_index,
+                    if from_saved_base {
+                        queue.next_avail.0
+                    } else {
+                        queue.avail_ring_idx_get()
+                    },
+                )
                 .map_err(VhostUserError::VhostUserSetVringBase)?;
 
             // No matter the queue, we set irq_evt for signaling the guest that buffers were
@@ -918,7 +935,7 @@ pub(crate) mod tests {
         let queues = [(0, &queue, &event_fd)];
 
         let interrupt = default_interrupt();
-        vuh.setup_backend(&guest_memory, &queues, interrupt.clone())
+        vuh.setup_backend(&guest_memory, &queues, interrupt.clone(), false)
             .unwrap();
 
         // VhostUserHandleImpl should correctly send memory and queues information to

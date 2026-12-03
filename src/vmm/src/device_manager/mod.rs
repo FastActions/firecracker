@@ -338,6 +338,11 @@ impl DeviceManager {
         }
     }
 
+    /// Whether virtio devices are attached over PCI rather than MMIO.
+    pub(crate) fn uses_pci_transport(&self) -> bool {
+        matches!(self.virtio_devices, VirtioDevices::Pci(_))
+    }
+
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn pci_devices(&self) -> Option<&PciDevices> {
         match &self.virtio_devices {

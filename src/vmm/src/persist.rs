@@ -29,6 +29,7 @@ use crate::device_manager::{DevicePersistError, DevicesState};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
+use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
@@ -160,6 +161,12 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// Diff snapshots are not supported with vhost-user block devices
+    DiffWithVhostUser,
+    /// Snapshots of vhost-user block devices are not supported on the PCI transport
+    PciWithVhostUser,
+    /// A microVM with a vhost-user block device must be paused to be snapshotted
+    RunningWithVhostUser,
 }
 
 /// Snapshot version
@@ -171,6 +178,25 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    // Pages a vhost-user backend writes are not in KVM's dirty log, so a
+    // diff snapshot would miss them.
+    if params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Diff
+        && vmm.has_vhost_user_block()
+    {
+        return Err(CreateSnapshotError::DiffWithVhostUser);
+    }
+    // Saving a vhost-user block device stops its ring, which a running guest
+    // would be left without.
+    if vmm.instance_info.state != crate::vmm_config::instance_info::VmState::Paused
+        && vmm.has_vhost_user_block()
+    {
+        return Err(CreateSnapshotError::RunningWithVhostUser);
+    }
+    // The PCI device manager does not save vhost-user block devices.
+    if vmm.device_manager.uses_pci_transport() && vmm.has_vhost_user_block() {
+        return Err(CreateSnapshotError::PciWithVhostUser);
+    }
+
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
@@ -371,6 +397,8 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     File(#[from] GuestMemoryFromFileError),
     /// Error creating guest memory from uffd: {0}
     Uffd(#[from] GuestMemoryFromUffdError),
+    /// Snapshots with vhost-user block devices restore only from a memory file
+    VhostUserNeedsFile,
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -452,6 +480,18 @@ pub fn restore_from_snapshot(
     let mem_backend_path = &params.mem_backend.backend_path;
     let mem_state = &microvm_state.vm_state.memory;
 
+    let is_vhost_user = |state: &BlockState| matches!(state, BlockState::VhostUser(_));
+    let has_vhost_user_block = match &microvm_state.device_states.virtio_state {
+        VirtioDevicesState::Mmio(s) => s
+            .block_devices
+            .iter()
+            .any(|b| is_vhost_user(&b.device_state)),
+        VirtioDevicesState::Pci(s) => s
+            .block_devices
+            .iter()
+            .any(|b| is_vhost_user(&b.device_state)),
+    };
+
     let (guest_memory, uffd) = match params.mem_backend.backend_type {
         MemBackendType::File => {
             if vm_resources.machine_config.huge_pages.is_hugetlbfs() {
@@ -466,10 +506,15 @@ pub fn restore_from_snapshot(
                     mem_state,
                     track_dirty_pages,
                     vm_resources.machine_config.huge_pages,
+                    has_vhost_user_block,
                 )
                 .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
                 None,
             )
+        }
+        // UFFD-backed memory is anonymous, which a vhost-user backend cannot map.
+        MemBackendType::Uffd if has_vhost_user_block => {
+            return Err(RestoreFromSnapshotGuestMemoryError::VhostUserNeedsFile.into());
         }
         MemBackendType::Uffd => guest_memory_from_uffd(
             mem_backend_path,
@@ -530,10 +575,25 @@ fn guest_memory_from_file(
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
+    shared: bool,
 ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
-    let mem_file = File::open(mem_file_path)?;
-    let guest_mem =
-        memory::snapshot_file(mem_file, mem_state.regions(), track_dirty_pages, huge_pages)?;
+    // A vhost-user backend maps guest memory through the region's file, so
+    // the memory file itself becomes the guest's RAM and takes its writes.
+    let mem_file = if shared {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mem_file_path)?
+    } else {
+        File::open(mem_file_path)?
+    };
+    let guest_mem = memory::snapshot_file(
+        mem_file,
+        mem_state.regions(),
+        track_dirty_pages,
+        huge_pages,
+        shared,
+    )?;
     Ok(guest_mem)
 }
 
