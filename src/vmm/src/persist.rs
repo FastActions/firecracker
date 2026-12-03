@@ -163,6 +163,10 @@ pub enum CreateSnapshotError {
     SnapshotBackingFile(&'static str, io::Error),
     /// Diff snapshots are not supported with vhost-user block devices
     DiffWithVhostUser,
+    /// Snapshots of vhost-user block devices are not supported on the PCI transport
+    PciWithVhostUser,
+    /// A microVM with a vhost-user block device must be paused to be snapshotted
+    RunningWithVhostUser,
 }
 
 /// Snapshot version
@@ -180,6 +184,17 @@ pub fn create_snapshot(
         && vmm.has_vhost_user_block()
     {
         return Err(CreateSnapshotError::DiffWithVhostUser);
+    }
+    // Saving a vhost-user block device stops its ring, which a running guest
+    // would be left without.
+    if vmm.instance_info.state != crate::vmm_config::instance_info::VmState::Paused
+        && vmm.has_vhost_user_block()
+    {
+        return Err(CreateSnapshotError::RunningWithVhostUser);
+    }
+    // The PCI device manager does not save vhost-user block devices.
+    if vmm.device_manager.uses_pci_transport() && vmm.has_vhost_user_block() {
+        return Err(CreateSnapshotError::PciWithVhostUser);
     }
 
     let microvm_state = vmm

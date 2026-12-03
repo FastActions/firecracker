@@ -280,7 +280,8 @@ impl<T: VhostUserHandleBackend> VhostUserBlockImpl<T> {
             self.queue_evts[0]
                 .write(1)
                 .expect("kicking vhost-user backend");
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            // The VMM thread's seccomp filter allows yielding but not sleeping.
+            std::thread::yield_now();
         }
         let base = self
             .vu_handle
