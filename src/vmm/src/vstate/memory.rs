@@ -1965,7 +1965,7 @@ mod tests {
         let page_size = HugePageConfig::Hugetlbfs2M.page_size();
         let mem = into_region_ext(
             anonymous(
-                &[(GuestAddress(0), 2 * page_size)],
+                [(GuestAddress(0), 2 * page_size)].into_iter(),
                 false,
                 HugePageConfig::Hugetlbfs2M,
             )
@@ -2002,7 +2002,7 @@ mod tests {
         }
         let page_size = HugePageConfig::Hugetlbfs2M.page_size();
         let mmap_region = anonymous(
-            &[(GuestAddress(0), 2 * page_size)],
+            [(GuestAddress(0), 2 * page_size)].into_iter(),
             false,
             HugePageConfig::Hugetlbfs2M,
         )
@@ -2059,12 +2059,7 @@ mod tests {
         let discard_addr = second_region.unchecked_add(page_size as u64);
         let regions = [(GuestAddress(0), page_size), (second_region, 2 * page_size)];
 
-        let mem = into_region_ext(
-            MemfdBacking::new(3 * page_size as u64, huge_pages)
-                .unwrap()
-                .allocate(&regions, false, huge_pages)
-                .unwrap(),
-        );
+        let mem = into_region_ext(memfd_backed(&regions, false, huge_pages).unwrap());
         mem.write(&vec![1; page_size], GuestAddress(0)).unwrap();
         mem.write(&vec![2; 2 * page_size], second_region).unwrap();
 

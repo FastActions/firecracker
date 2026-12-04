@@ -40,7 +40,7 @@ use vmm::vmm_config::snapshot::{
 use vmm::vmm_config::vsock::VsockDeviceConfig;
 use vmm::vstate::memory::test_utils::into_region_ext;
 use vmm::vstate::memory::{
-    Bytes, GuestAddress, GuestMemoryExtension, GuestMemoryRegion, MemfdBacking,
+    Bytes, GuestAddress, GuestMemoryExtension, GuestMemoryRegion, memfd_backed,
 };
 use vmm::{DumpCpuConfigError, EventManager, FcExitCode, Vmm};
 use vmm_sys_util::tempfile::TempFile;
@@ -184,14 +184,12 @@ fn test_dirty_bitmap_success() {
 fn test_discard_range_on_memfd_notifies_uffd() {
     let page_size = host_page_size();
     let mem = into_region_ext(
-        MemfdBacking::new(2 * page_size as u64, HugePageConfig::None)
-            .unwrap()
-            .allocate(
-                &[(GuestAddress(0), 2 * page_size)],
-                false,
-                HugePageConfig::None,
-            )
-            .unwrap(),
+        memfd_backed(
+            &[(GuestAddress(0), 2 * page_size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap(),
     );
     mem.write(&vec![1; 2 * page_size], GuestAddress(0)).unwrap();
     let region = mem.iter().next().unwrap();
