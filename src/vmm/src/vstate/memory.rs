@@ -1339,6 +1339,35 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_file_shared_writes_reach_the_file() {
+        // A vhost-user backend maps the same file, so it sees guest writes
+        // only if the VMM's mapping is shared.
+        for shared in [true, false] {
+            let page_size = 0x1000;
+            let mut file = TempFile::new().unwrap().into_file();
+            file.write_all(&vec![0x42u8; page_size]).unwrap();
+
+            let regions = vec![(GuestAddress(0), page_size)];
+            let guest_regions = snapshot_file(
+                file.try_clone().unwrap(),
+                regions.into_iter(),
+                false,
+                HugePageConfig::None,
+                shared,
+            )
+            .unwrap();
+            let region = &guest_regions[0];
+            let start = MemoryRegionAddress(0);
+            assert_eq!(region.read_obj::<u8>(start).unwrap(), 0x42);
+            region.write_obj(0x17u8, start).unwrap();
+
+            let mut in_file = [0u8; 1];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut in_file, 0).unwrap();
+            assert_eq!(in_file[0], if shared { 0x17 } else { 0x42 });
+        }
+    }
+
+    #[test]
     fn test_snapshot_file_multiple_regions() {
         let page_size = 0x1000;
         let total_size = 3 * page_size;

@@ -726,6 +726,7 @@ fn send_uffd_handshake(
 mod tests {
     use std::os::unix::net::UnixListener;
 
+    use vmm_sys_util::tempdir::TempDir;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -735,15 +736,19 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmgenid_device;
     use crate::builder::tests::{
-        CustomBlockConfig, default_kernel_cmdline, default_vmm, insert_balloon_device,
-        insert_block_devices, insert_net_device, insert_vsock_device,
+        CustomBlockConfig, default_kernel_cmdline, default_vmm, default_vmm_with_pci,
+        insert_balloon_device, insert_block_devices, insert_net_device,
+        insert_vhost_user_block_device, insert_vsock_device,
     };
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::vhost_user::tests::FakeBackend;
     use crate::snapshot::Persist;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
+    use crate::vmm_config::instance_info::VmState;
     use crate::vmm_config::net::NetworkInterfaceConfig;
+    use crate::vmm_config::snapshot::{MemBackendConfig, SnapshotType};
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
 
@@ -848,6 +853,130 @@ mod tests {
             panic!("expected MMIO virtio device state");
         };
         assert_eq!(restored_mmio, mmio)
+    }
+
+    /// A VMM in `state` with one vhost-user block device, on the PCI
+    /// transport if `pci`, and the backend that device is connected to.
+    fn vmm_with_vhost_user_block(pci: bool, state: VmState) -> (Vmm, FakeBackend) {
+        let backend = FakeBackend::new(0);
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vmm = if pci {
+            default_vmm_with_pci()
+        } else {
+            default_vmm()
+        };
+        insert_vhost_user_block_device(
+            &mut vmm,
+            &mut default_kernel_cmdline(),
+            &mut event_manager,
+            "scratch",
+            &backend.socket,
+        );
+        vmm.instance_info.state = state;
+        (vmm, backend)
+    }
+
+    /// Calls `create_snapshot` and checks that it wrote neither file.
+    fn create_snapshot_err(vmm: &mut Vmm, snapshot_type: SnapshotType) -> CreateSnapshotError {
+        let dir = TempDir::new().unwrap();
+        let params = CreateSnapshotParams {
+            snapshot_type,
+            snapshot_path: dir.as_path().join("vmstate"),
+            mem_file_path: dir.as_path().join("mem"),
+            sync_snapshot_files: false,
+        };
+        let err = create_snapshot(vmm, &VmInfo::default(), &params).unwrap_err();
+        assert!(!params.snapshot_path.exists());
+        assert!(!params.mem_file_path.exists());
+        err
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_diff_with_vhost_user_block() {
+        let (mut vmm, _backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        assert!(vmm.has_vhost_user_block());
+        assert!(matches!(
+            create_snapshot_err(&mut vmm, SnapshotType::Diff),
+            CreateSnapshotError::DiffWithVhostUser
+        ));
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_running_vm_with_vhost_user_block() {
+        for state in [VmState::Running, VmState::NotStarted] {
+            let (mut vmm, _backend) = vmm_with_vhost_user_block(false, state);
+            assert!(matches!(
+                create_snapshot_err(&mut vmm, SnapshotType::Full),
+                CreateSnapshotError::RunningWithVhostUser
+            ));
+        }
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_pci_with_vhost_user_block() {
+        let (mut vmm, _backend) = vmm_with_vhost_user_block(true, VmState::Paused);
+        assert!(vmm.has_vhost_user_block());
+        assert!(matches!(
+            create_snapshot_err(&mut vmm, SnapshotType::Full),
+            CreateSnapshotError::PciWithVhostUser
+        ));
+    }
+
+    #[test]
+    fn test_restore_rejects_uffd_with_vhost_user_block() {
+        let (vmm, _backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        let vcpu_states = vec![VcpuState::default()];
+        #[cfg(target_arch = "aarch64")]
+        let mpidrs = construct_kvm_mpidrs(&vcpu_states);
+        let microvm_state = MicrovmState {
+            device_states: vmm.device_manager.save(),
+            vcpu_states,
+            kvm_state: Default::default(),
+            vm_info: VmInfo {
+                mem_size_mib: 128,
+                ..Default::default()
+            },
+            #[cfg(target_arch = "aarch64")]
+            vm_state: vmm.vm.as_kvm().unwrap().save_state(&mpidrs).unwrap(),
+            #[cfg(target_arch = "x86_64")]
+            vm_state: vmm.vm.as_kvm().unwrap().save_state().unwrap(),
+        };
+        let dir = TempDir::new().unwrap();
+        let snapshot_path = dir.as_path().join("vmstate");
+        snapshot_state_to_file(&microvm_state, &snapshot_path, false).unwrap();
+
+        // The memory backend is rejected before anything connects to it.
+        let params = LoadSnapshotParams {
+            snapshot_path,
+            mem_backend: MemBackendConfig {
+                backend_path: dir.as_path().join("uffd.sock"),
+                backend_type: MemBackendType::Uffd,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            clock_realtime: false,
+            huge_pages: Default::default(),
+        };
+        let Err(err) = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut EventManager::new().unwrap(),
+            &BpfThreadMap::new(),
+            &params,
+            &mut VmResources::default(),
+        ) else {
+            panic!("restored a vhost-user block device over UFFD");
+        };
+        assert!(
+            matches!(
+                err,
+                RestoreFromSnapshotError::GuestMemory(
+                    RestoreFromSnapshotGuestMemoryError::VhostUserNeedsFile
+                )
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
