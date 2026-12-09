@@ -95,6 +95,10 @@
                 "comment": "Used for drive patching & rescanning, for reading the local timezone from /etc/localtime"
             },
             {
+                "syscall": "geteuid",
+                "comment": "Used for checking the owner of a snapshot memory file that backs guest memory shared with a vhost-user backend"
+            },
+            {
                 "syscall": "ftruncate",
                 "comment": "Used for snapshotting"
             },

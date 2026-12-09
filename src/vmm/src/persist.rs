@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::forget;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -155,6 +156,8 @@ pub enum CreateSnapshotError {
     Memory(#[from] MemoryError),
     /// Cannot perform {0} on the memory backing file: {1}
     MemoryBackingFile(&'static str, io::Error),
+    /// The memory backing file of a snapshot with vhost-user block devices must be private to this process's user: {0}
+    MemoryBackingFileNotPrivate(MemoryFileExposure),
     /// Cannot save the microVM state: {0}
     MicrovmState(MicrovmStateError),
     /// Cannot serialize the microVM state: {0}
@@ -216,6 +219,9 @@ pub fn create_snapshot(
         &params.mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
+        // A restore with a vhost-user block device maps this file shared, so
+        // it becomes the restored guest's RAM.
+        vmm.has_vhost_user_block(),
     )?;
 
     // We need to mark queues as dirty again for all activated devices. The reason we
@@ -568,6 +574,32 @@ pub enum GuestMemoryFromFileError {
     Restore(#[from] MemoryError),
     /// Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use uffd.
     HugetlbfsSnapshot,
+    /// A memory file restored with vhost-user block devices must be private to this process's user: {0}
+    SharedFileNotPrivate(MemoryFileExposure),
+}
+
+/// How a memory file that backs a running guest's RAM is exposed to other users.
+#[derive(Debug, thiserror::Error, displaydoc::Display, PartialEq, Eq)]
+pub enum MemoryFileExposure {
+    /// it is owned by uid {0}, not by this process (uid {1})
+    Owner(u32, u32),
+    /// its mode gives group or others access ({0:o})
+    Mode(u32),
+}
+
+/// Checks that only the user of this process can open `file`.
+pub(crate) fn memory_file_exposure(file: &File) -> Result<Option<MemoryFileExposure>, io::Error> {
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Ok(Some(MemoryFileExposure::Owner(metadata.uid(), euid)));
+    }
+    let exposed = metadata.permissions().mode() & 0o077;
+    if exposed != 0 {
+        return Ok(Some(MemoryFileExposure::Mode(exposed)));
+    }
+    Ok(None)
 }
 
 fn guest_memory_from_file(
@@ -580,10 +612,15 @@ fn guest_memory_from_file(
     // A vhost-user backend maps guest memory through the region's file, so
     // the memory file itself becomes the guest's RAM and takes its writes.
     let mem_file = if shared {
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(mem_file_path)?
+            .open(mem_file_path)?;
+        // Whoever can read the file can read the running guest's memory.
+        if let Some(exposure) = memory_file_exposure(&file)? {
+            return Err(GuestMemoryFromFileError::SharedFileNotPrivate(exposure));
+        }
+        file
     } else {
         File::open(mem_file_path)?
     };
@@ -997,6 +1034,48 @@ mod tests {
         assert_eq!(uffd_regions[0].size, 0x20000);
         assert_eq!(uffd_regions[0].offset, 0);
         assert_eq!(uffd_regions[0].page_size, HugePageConfig::None.page_size());
+    }
+
+    #[test]
+    fn test_shared_memory_file_must_be_private() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path();
+        let restore = || {
+            guest_memory_from_file(
+                path,
+                &GuestMemoryState::default(),
+                false,
+                HugePageConfig::None,
+                true,
+            )
+        };
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o604)).unwrap();
+        let err = restore().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GuestMemoryFromFileError::SharedFileNotPrivate(MemoryFileExposure::Mode(0o004))
+            ),
+            "{err:?}"
+        );
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        restore().unwrap();
+
+        // The unit tests run as root, which can give the file away.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(path, Some(1), None).unwrap();
+            let err = restore().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GuestMemoryFromFileError::SharedFileNotPrivate(MemoryFileExposure::Owner(1, 0))
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
