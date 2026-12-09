@@ -200,6 +200,22 @@ pub fn create_snapshot(
         return Err(CreateSnapshotError::PciWithVhostUser);
     }
 
+    // An existing memory file that is not private is rejected before the
+    // devices are saved and the state file is written.
+    if vmm.has_vhost_user_block() {
+        match OpenOptions::new().write(true).open(&params.mem_file_path) {
+            Ok(file) => {
+                if let Some(exposure) = memory_file_exposure(&file)
+                    .map_err(|err| CreateSnapshotError::MemoryBackingFile("get_metadata", err))?
+                {
+                    return Err(CreateSnapshotError::MemoryBackingFileNotPrivate(exposure));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(CreateSnapshotError::MemoryBackingFile("open", err)),
+        }
+    }
+
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
@@ -957,6 +973,39 @@ mod tests {
             create_snapshot_err(&mut vmm, SnapshotType::Full),
             CreateSnapshotError::PciWithVhostUser
         ));
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_exposed_memory_file_before_writing() {
+        let (mut vmm, backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        let dir = TempDir::new().unwrap();
+        let params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: dir.as_path().join("vmstate"),
+            mem_file_path: dir.as_path().join("mem"),
+            sync_snapshot_files: false,
+        };
+        // The files of an earlier snapshot, which belong together.
+        std::fs::write(&params.snapshot_path, b"state").unwrap();
+        std::fs::write(&params.mem_file_path, b"memory").unwrap();
+        std::fs::set_permissions(
+            &params.mem_file_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let err = create_snapshot(&mut vmm, &VmInfo::default(), &params).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateSnapshotError::MemoryBackingFileNotPrivate(MemoryFileExposure::Mode(0o044))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&params.snapshot_path).unwrap(), b"state");
+        assert_eq!(std::fs::read(&params.mem_file_path).unwrap(), b"memory");
+        // The device was not saved, so its ring was not stopped.
+        assert_eq!(backend.wait_for(|state| Some(state.ring_stops)), 0);
     }
 
     #[test]

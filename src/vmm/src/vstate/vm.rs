@@ -619,13 +619,14 @@ impl KvmVm {
             .open(mem_file_path)
             .map_err(|err| MemoryBackingFile("open", err))?;
 
-        // The mode above only applies to a file this call creates.
+        // The mode above only applies to a file this call creates. `create_snapshot` checks an
+        // existing file before it writes anything; this covers the file opened here.
         if private
             && let Some(exposure) = crate::persist::memory_file_exposure(&file)
                 .map_err(|err| MemoryBackingFile("get_metadata", err))?
-            {
-                return Err(MemoryBackingFileNotPrivate(exposure));
-            }
+        {
+            return Err(MemoryBackingFileNotPrivate(exposure));
+        }
 
         // Determine what size our total memory area is.
         let mem_size_mib = mem_size_mib(self.guest_memory());
