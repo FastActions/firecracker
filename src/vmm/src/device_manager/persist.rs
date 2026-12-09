@@ -302,10 +302,6 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
                 // Both virtio-block and vhost-user-block share same device type.
                 VirtioDeviceType::Block => {
                     let block = locked_device.as_mut_any().downcast_mut::<Block>().unwrap();
-                    assert!(
-                        !block.is_vhost_user(),
-                        "vhost-user-block does not support snapshotting yet"
-                    );
                     let device_state = block.save();
                     states.block_devices.push(VirtioDeviceState {
                         device_id,
@@ -487,7 +483,7 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
             restore_helper(
                 device,
                 block_state.device_state.is_activated(),
-                false,
+                matches!(block_state.device_state, BlockState::VhostUser(_)),
                 &block_state.device_id,
                 &block_state.transport_state,
                 &block_state.device_info,
@@ -648,6 +644,7 @@ mod tests {
     use crate::builder::tests::*;
     use crate::device_manager;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::vhost_user::tests::FakeBackend;
     use crate::resources::VmmConfig;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
     use crate::vmm_config::entropy::EntropyDeviceConfig;
@@ -695,6 +692,50 @@ mod tests {
 
             true
         }
+    }
+
+    #[test]
+    fn test_vhost_user_block_persistence() {
+        let backend = FakeBackend::new(0);
+        let serialized_data = {
+            let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+            let mut vmm = default_vmm();
+            insert_vhost_user_block_device(
+                &mut vmm,
+                &mut default_kernel_cmdline(),
+                &mut event_manager,
+                "scratch",
+                &backend.socket,
+            );
+            bitcode::serialize(&vmm.device_manager.save()).unwrap()
+        };
+
+        let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+        let vmm = default_vmm();
+        let device_manager_state: device_manager::DevicesState =
+            bitcode::deserialize(&serialized_data).unwrap();
+        let device_manager::VirtioDevicesState::Mmio(mmio_state) =
+            &device_manager_state.virtio_state
+        else {
+            panic!("expected MMIO virtio device state");
+        };
+        assert_eq!(mmio_state.block_devices.len(), 1);
+        let vm_resources = &mut VmResources::default();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let restore_args = MMIODevManagerConstructorArgs {
+            mem: kvm_vm.guest_memory(),
+            vm: &kvm_vm,
+            event_manager: &mut event_manager,
+            vm_resources,
+            instance_id: "microvm-id",
+        };
+        let restored = MMIOVirtioDevices::restore(restore_args, mmio_state).unwrap();
+
+        assert_eq!(restored.virtio_devices.len(), 1);
+        let block = vm_resources.block.devices.front().unwrap().lock().unwrap();
+        assert!(block.is_vhost_user());
+        assert_eq!(block.id(), "scratch");
+        assert_eq!(block.config().socket.as_deref(), Some(&*backend.socket));
     }
 
     #[test]

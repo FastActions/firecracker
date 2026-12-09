@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::forget;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -29,6 +30,7 @@ use crate::device_manager::{DevicePersistError, DevicesState};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
+use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
@@ -154,12 +156,20 @@ pub enum CreateSnapshotError {
     Memory(#[from] MemoryError),
     /// Cannot perform {0} on the memory backing file: {1}
     MemoryBackingFile(&'static str, io::Error),
+    /// The memory backing file of a snapshot with vhost-user block devices must be private to this process's user: {0}
+    MemoryBackingFileNotPrivate(MemoryFileExposure),
     /// Cannot save the microVM state: {0}
     MicrovmState(MicrovmStateError),
     /// Cannot serialize the microVM state: {0}
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// Diff snapshots are not supported with vhost-user block devices
+    DiffWithVhostUser,
+    /// Snapshots of vhost-user block devices are not supported on the PCI transport
+    PciWithVhostUser,
+    /// A microVM with a vhost-user block device must be paused to be snapshotted
+    RunningWithVhostUser,
 }
 
 /// Snapshot version
@@ -171,6 +181,41 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    // Pages a vhost-user backend writes are not in KVM's dirty log, so a
+    // diff snapshot would miss them.
+    if params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Diff
+        && vmm.has_vhost_user_block()
+    {
+        return Err(CreateSnapshotError::DiffWithVhostUser);
+    }
+    // Saving a vhost-user block device stops its ring, which a running guest
+    // would be left without.
+    if vmm.instance_info.state != crate::vmm_config::instance_info::VmState::Paused
+        && vmm.has_vhost_user_block()
+    {
+        return Err(CreateSnapshotError::RunningWithVhostUser);
+    }
+    // The PCI device manager does not save vhost-user block devices.
+    if vmm.device_manager.uses_pci_transport() && vmm.has_vhost_user_block() {
+        return Err(CreateSnapshotError::PciWithVhostUser);
+    }
+
+    // An existing memory file that is not private is rejected before the
+    // devices are saved and the state file is written.
+    if vmm.has_vhost_user_block() {
+        match OpenOptions::new().write(true).open(&params.mem_file_path) {
+            Ok(file) => {
+                if let Some(exposure) = memory_file_exposure(&file)
+                    .map_err(|err| CreateSnapshotError::MemoryBackingFile("get_metadata", err))?
+                {
+                    return Err(CreateSnapshotError::MemoryBackingFileNotPrivate(exposure));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(CreateSnapshotError::MemoryBackingFile("open", err)),
+        }
+    }
+
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
@@ -190,6 +235,9 @@ pub fn create_snapshot(
         &params.mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
+        // A restore with a vhost-user block device maps this file shared, so
+        // it becomes the restored guest's RAM.
+        vmm.has_vhost_user_block(),
     )?;
 
     // We need to mark queues as dirty again for all activated devices. The reason we
@@ -371,6 +419,8 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     File(#[from] GuestMemoryFromFileError),
     /// Error creating guest memory from uffd: {0}
     Uffd(#[from] GuestMemoryFromUffdError),
+    /// Snapshots with vhost-user block devices restore only from a memory file
+    VhostUserNeedsFile,
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -452,6 +502,18 @@ pub fn restore_from_snapshot(
     let mem_backend_path = &params.mem_backend.backend_path;
     let mem_state = &microvm_state.vm_state.memory;
 
+    let is_vhost_user = |state: &BlockState| matches!(state, BlockState::VhostUser(_));
+    let has_vhost_user_block = match &microvm_state.device_states.virtio_state {
+        VirtioDevicesState::Mmio(s) => s
+            .block_devices
+            .iter()
+            .any(|b| is_vhost_user(&b.device_state)),
+        VirtioDevicesState::Pci(s) => s
+            .block_devices
+            .iter()
+            .any(|b| is_vhost_user(&b.device_state)),
+    };
+
     let (guest_memory, uffd) = match params.mem_backend.backend_type {
         MemBackendType::File => {
             if vm_resources.machine_config.huge_pages.is_hugetlbfs() {
@@ -466,10 +528,15 @@ pub fn restore_from_snapshot(
                     mem_state,
                     track_dirty_pages,
                     vm_resources.machine_config.huge_pages,
+                    has_vhost_user_block,
                 )
                 .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
                 None,
             )
+        }
+        // UFFD-backed memory is anonymous, which a vhost-user backend cannot map.
+        MemBackendType::Uffd if has_vhost_user_block => {
+            return Err(RestoreFromSnapshotGuestMemoryError::VhostUserNeedsFile.into());
         }
         MemBackendType::Uffd => guest_memory_from_uffd(
             mem_backend_path,
@@ -523,6 +590,32 @@ pub enum GuestMemoryFromFileError {
     Restore(#[from] MemoryError),
     /// Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use uffd.
     HugetlbfsSnapshot,
+    /// A memory file restored with vhost-user block devices must be private to this process's user: {0}
+    SharedFileNotPrivate(MemoryFileExposure),
+}
+
+/// How a memory file that backs a running guest's RAM is exposed to other users.
+#[derive(Debug, thiserror::Error, displaydoc::Display, PartialEq, Eq)]
+pub enum MemoryFileExposure {
+    /// it is owned by uid {0}, not by this process (uid {1})
+    Owner(u32, u32),
+    /// its mode gives group or others access ({0:o})
+    Mode(u32),
+}
+
+/// Checks that only the user of this process can open `file`.
+pub(crate) fn memory_file_exposure(file: &File) -> Result<Option<MemoryFileExposure>, io::Error> {
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Ok(Some(MemoryFileExposure::Owner(metadata.uid(), euid)));
+    }
+    let exposed = metadata.permissions().mode() & 0o077;
+    if exposed != 0 {
+        return Ok(Some(MemoryFileExposure::Mode(exposed)));
+    }
+    Ok(None)
 }
 
 fn guest_memory_from_file(
@@ -530,10 +623,30 @@ fn guest_memory_from_file(
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
+    shared: bool,
 ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
-    let mem_file = File::open(mem_file_path)?;
-    let guest_mem =
-        memory::snapshot_file(mem_file, mem_state.regions(), track_dirty_pages, huge_pages)?;
+    // A vhost-user backend maps guest memory through the region's file, so
+    // the memory file itself becomes the guest's RAM and takes its writes.
+    let mem_file = if shared {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mem_file_path)?;
+        // Whoever can read the file can read the running guest's memory.
+        if let Some(exposure) = memory_file_exposure(&file)? {
+            return Err(GuestMemoryFromFileError::SharedFileNotPrivate(exposure));
+        }
+        file
+    } else {
+        File::open(mem_file_path)?
+    };
+    let guest_mem = memory::snapshot_file(
+        mem_file,
+        mem_state.regions(),
+        track_dirty_pages,
+        huge_pages,
+        shared,
+    )?;
     Ok(guest_mem)
 }
 
@@ -666,6 +779,7 @@ fn send_uffd_handshake(
 mod tests {
     use std::os::unix::net::UnixListener;
 
+    use vmm_sys_util::tempdir::TempDir;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -675,15 +789,19 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmgenid_device;
     use crate::builder::tests::{
-        CustomBlockConfig, default_kernel_cmdline, default_vmm, insert_balloon_device,
-        insert_block_devices, insert_net_device, insert_vsock_device,
+        CustomBlockConfig, default_kernel_cmdline, default_vmm, default_vmm_with_pci,
+        insert_balloon_device, insert_block_devices, insert_net_device,
+        insert_vhost_user_block_device, insert_vsock_device,
     };
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::vhost_user::tests::FakeBackend;
     use crate::snapshot::Persist;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
+    use crate::vmm_config::instance_info::VmState;
     use crate::vmm_config::net::NetworkInterfaceConfig;
+    use crate::vmm_config::snapshot::{MemBackendConfig, SnapshotType};
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
 
@@ -790,6 +908,163 @@ mod tests {
         assert_eq!(restored_mmio, mmio)
     }
 
+    /// A VMM in `state` with one vhost-user block device, on the PCI
+    /// transport if `pci`, and the backend that device is connected to.
+    fn vmm_with_vhost_user_block(pci: bool, state: VmState) -> (Vmm, FakeBackend) {
+        let backend = FakeBackend::new(0);
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vmm = if pci {
+            default_vmm_with_pci()
+        } else {
+            default_vmm()
+        };
+        insert_vhost_user_block_device(
+            &mut vmm,
+            &mut default_kernel_cmdline(),
+            &mut event_manager,
+            "scratch",
+            &backend.socket,
+        );
+        vmm.instance_info.state = state;
+        (vmm, backend)
+    }
+
+    /// Calls `create_snapshot` and checks that it wrote neither file.
+    fn create_snapshot_err(vmm: &mut Vmm, snapshot_type: SnapshotType) -> CreateSnapshotError {
+        let dir = TempDir::new().unwrap();
+        let params = CreateSnapshotParams {
+            snapshot_type,
+            snapshot_path: dir.as_path().join("vmstate"),
+            mem_file_path: dir.as_path().join("mem"),
+            sync_snapshot_files: false,
+        };
+        let err = create_snapshot(vmm, &VmInfo::default(), &params).unwrap_err();
+        assert!(!params.snapshot_path.exists());
+        assert!(!params.mem_file_path.exists());
+        err
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_diff_with_vhost_user_block() {
+        let (mut vmm, _backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        assert!(vmm.has_vhost_user_block());
+        assert!(matches!(
+            create_snapshot_err(&mut vmm, SnapshotType::Diff),
+            CreateSnapshotError::DiffWithVhostUser
+        ));
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_running_vm_with_vhost_user_block() {
+        for state in [VmState::Running, VmState::NotStarted] {
+            let (mut vmm, _backend) = vmm_with_vhost_user_block(false, state);
+            assert!(matches!(
+                create_snapshot_err(&mut vmm, SnapshotType::Full),
+                CreateSnapshotError::RunningWithVhostUser
+            ));
+        }
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_pci_with_vhost_user_block() {
+        let (mut vmm, _backend) = vmm_with_vhost_user_block(true, VmState::Paused);
+        assert!(vmm.has_vhost_user_block());
+        assert!(matches!(
+            create_snapshot_err(&mut vmm, SnapshotType::Full),
+            CreateSnapshotError::PciWithVhostUser
+        ));
+    }
+
+    #[test]
+    fn test_create_snapshot_rejects_exposed_memory_file_before_writing() {
+        let (mut vmm, backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        let dir = TempDir::new().unwrap();
+        let params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: dir.as_path().join("vmstate"),
+            mem_file_path: dir.as_path().join("mem"),
+            sync_snapshot_files: false,
+        };
+        // The files of an earlier snapshot, which belong together.
+        std::fs::write(&params.snapshot_path, b"state").unwrap();
+        std::fs::write(&params.mem_file_path, b"memory").unwrap();
+        std::fs::set_permissions(
+            &params.mem_file_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let err = create_snapshot(&mut vmm, &VmInfo::default(), &params).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateSnapshotError::MemoryBackingFileNotPrivate(MemoryFileExposure::Mode(0o044))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&params.snapshot_path).unwrap(), b"state");
+        assert_eq!(std::fs::read(&params.mem_file_path).unwrap(), b"memory");
+        // The device was not saved, so its ring was not stopped.
+        assert_eq!(backend.wait_for(|state| Some(state.ring_stops)), 0);
+    }
+
+    #[test]
+    fn test_restore_rejects_uffd_with_vhost_user_block() {
+        let (vmm, _backend) = vmm_with_vhost_user_block(false, VmState::Paused);
+        let vcpu_states = vec![VcpuState::default()];
+        #[cfg(target_arch = "aarch64")]
+        let mpidrs = construct_kvm_mpidrs(&vcpu_states);
+        let microvm_state = MicrovmState {
+            device_states: vmm.device_manager.save(),
+            vcpu_states,
+            kvm_state: Default::default(),
+            vm_info: VmInfo {
+                mem_size_mib: 128,
+                ..Default::default()
+            },
+            #[cfg(target_arch = "aarch64")]
+            vm_state: vmm.vm.as_kvm().unwrap().save_state(&mpidrs).unwrap(),
+            #[cfg(target_arch = "x86_64")]
+            vm_state: vmm.vm.as_kvm().unwrap().save_state().unwrap(),
+        };
+        let dir = TempDir::new().unwrap();
+        let snapshot_path = dir.as_path().join("vmstate");
+        snapshot_state_to_file(&microvm_state, &snapshot_path, false).unwrap();
+
+        // The memory backend is rejected before anything connects to it.
+        let params = LoadSnapshotParams {
+            snapshot_path,
+            mem_backend: MemBackendConfig {
+                backend_path: dir.as_path().join("uffd.sock"),
+                backend_type: MemBackendType::Uffd,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            clock_realtime: false,
+            huge_pages: Default::default(),
+        };
+        let Err(err) = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut EventManager::new().unwrap(),
+            &BpfThreadMap::new(),
+            &params,
+            &mut VmResources::default(),
+        ) else {
+            panic!("restored a vhost-user block device over UFFD");
+        };
+        assert!(
+            matches!(
+                err,
+                RestoreFromSnapshotError::GuestMemory(
+                    RestoreFromSnapshotGuestMemoryError::VhostUserNeedsFile
+                )
+            ),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn test_create_guest_memory() {
         let mem_state = GuestMemoryState {
@@ -808,6 +1083,48 @@ mod tests {
         assert_eq!(uffd_regions[0].size, 0x20000);
         assert_eq!(uffd_regions[0].offset, 0);
         assert_eq!(uffd_regions[0].page_size, HugePageConfig::None.page_size());
+    }
+
+    #[test]
+    fn test_shared_memory_file_must_be_private() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path();
+        let restore = || {
+            guest_memory_from_file(
+                path,
+                &GuestMemoryState::default(),
+                false,
+                HugePageConfig::None,
+                true,
+            )
+        };
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o604)).unwrap();
+        let err = restore().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GuestMemoryFromFileError::SharedFileNotPrivate(MemoryFileExposure::Mode(0o004))
+            ),
+            "{err:?}"
+        );
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        restore().unwrap();
+
+        // The unit tests run as root, which can give the file away.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(path, Some(1), None).unwrap();
+            let err = restore().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GuestMemoryFromFileError::SharedFileNotPrivate(MemoryFileExposure::Owner(1, 0))
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

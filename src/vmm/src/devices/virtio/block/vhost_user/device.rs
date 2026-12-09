@@ -120,6 +120,9 @@ impl From<VhostUserBlockConfig> for BlockDeviceConfig {
 
 pub type VhostUserBlock = VhostUserBlockImpl<Frontend>;
 
+/// How long a snapshot waits for the backend to complete in-flight requests.
+const SAVE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// vhost-user block device.
 pub struct VhostUserBlockImpl<T: VhostUserHandleBackend> {
     // Virtio fields.
@@ -144,6 +147,10 @@ pub struct VhostUserBlockImpl<T: VhostUserHandleBackend> {
     pub vu_handle: VhostUserHandleImpl<T>,
     pub vu_acked_protocol_features: u64,
     pub metrics: Arc<VhostUserDeviceMetrics>,
+    /// The backend's ring is stopped and `queues[0].next_avail` holds the
+    /// base it stopped at: set by `prepare_save` and on restore, cleared when
+    /// the ring is handed back to the backend.
+    pub ring_stopped: bool,
 }
 
 // Need custom implementation because otherwise `Debug` is required for `vhost::Master`
@@ -247,12 +254,67 @@ impl<T: VhostUserHandleBackend> VhostUserBlockImpl<T> {
             vu_handle,
             vu_acked_protocol_features: acked_protocol_features,
             metrics,
+            ring_stopped: false,
         })
     }
 
     /// Prepare device for being snapshotted.
+    ///
+    /// Stops the backend's ring. The backend answers once every request it
+    /// popped is complete, so guest memory and the used ring are final and
+    /// the returned base is where a backend resumes.
     pub fn prepare_save(&mut self) {
-        unimplemented!("VhostUserBlock does not support snapshotting yet");
+        if !self.device_state.is_activated() || self.ring_stopped {
+            return;
+        }
+        // vCPUs are paused, so the avail index is final. Wait for the backend
+        // to answer everything the guest queued; a request the guest queued
+        // without getting to notify is kicked on its behalf.
+        let deadline = std::time::Instant::now() + SAVE_DRAIN_TIMEOUT;
+        let avail = self.queues[0].avail_ring_idx_get();
+        while self.queues[0].used_ring_idx_get() != avail {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "vhost-user backend did not complete in-flight requests"
+            );
+            self.queue_evts[0]
+                .write(1)
+                .expect("kicking vhost-user backend");
+            // The VMM thread's seccomp filter allows yielding but not sleeping.
+            std::thread::yield_now();
+        }
+        let base = self
+            .vu_handle
+            .vu
+            .get_vring_base(0)
+            .expect("vhost-user backend failed to stop its ring");
+        #[allow(clippy::cast_possible_truncation)]
+        let base = std::num::Wrapping(base as u16);
+        assert_eq!(base.0, avail, "vhost-user backend stopped mid-ring");
+        self.queues[0].next_avail = base;
+        self.queues[0].next_used = base;
+        self.ring_stopped = true;
+    }
+
+    /// Hands a ring stopped by `prepare_save` back to the backend.
+    pub fn restart_ring(&mut self) -> Result<(), VhostUserBlockError> {
+        if !self.ring_stopped {
+            return Ok(());
+        }
+        let Some(active) = self.device_state.active_state() else {
+            return Ok(());
+        };
+        let (mem, interrupt) = (active.mem.clone(), active.interrupt.clone());
+        self.vu_handle
+            .setup_backend(
+                &mem,
+                &[(0, &self.queues[0], &self.queue_evts[0])],
+                interrupt,
+                true,
+            )
+            .map_err(VhostUserBlockError::VhostUser)?;
+        self.ring_stopped = false;
+        Ok(())
     }
 
     pub fn config(&self) -> VhostUserBlockConfig {
@@ -372,6 +434,7 @@ where
                     &mem,
                     &[(0, &self.queues[0], &self.queue_evts[0])],
                     interrupt.clone(),
+                    self.ring_stopped,
                 )
             })
             .map_err(|err| {
@@ -379,6 +442,7 @@ where
                 ActivateError::VhostUser(err)
             })?;
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
+        self.ring_stopped = false;
         let delta_us = get_time_us(ClockType::Monotonic) - start_time;
         self.metrics.activate_time_us.store(delta_us);
         Ok(())

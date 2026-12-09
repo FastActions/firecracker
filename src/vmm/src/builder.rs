@@ -928,6 +928,46 @@ pub(crate) mod tests {
         block_files
     }
 
+    /// Attaches a non-root block device served by the vhost-user backend
+    /// listening on `socket`.
+    pub(crate) fn insert_vhost_user_block_device(
+        vmm: &mut Vmm,
+        cmdline: &mut Cmdline,
+        event_manager: &mut EventManager,
+        drive_id: &str,
+        socket: &str,
+    ) {
+        let mut block_dev_configs = BlockBuilder::new();
+        let block_device_config = BlockDeviceConfig {
+            drive_id: drive_id.to_string(),
+            partuuid: None,
+            is_root_device: false,
+            cache_type: CacheType::Unsafe,
+
+            is_read_only: None,
+            discard: None,
+            path_on_host: None,
+            rate_limiter: None,
+            file_engine_type: None,
+            blk_size: None,
+            topology: None,
+
+            socket: Some(socket.to_string()),
+        };
+        block_dev_configs
+            .insert(block_device_config, false)
+            .unwrap();
+
+        attach_block_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            cmdline,
+            block_dev_configs.devices.iter(),
+            event_manager,
+        )
+        .unwrap();
+    }
+
     pub(crate) fn insert_net_device(
         vmm: &mut Vmm,
         cmdline: &mut Cmdline,

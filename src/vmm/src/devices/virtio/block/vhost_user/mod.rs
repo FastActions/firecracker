@@ -20,8 +20,10 @@ pub const QUEUE_SIZE: u16 = 256;
 pub enum VhostUserBlockError {
     /// Cannot create config
     Config,
-    /// Snapshotting of vhost-user-blk devices is not supported
-    SnapshottingNotSupported,
+    /// Backend no longer offers features the guest acked: {0:#x}
+    RestoreFeatures(u64),
+    /// Restoring queue state: {0}
+    Persist(crate::devices::virtio::persist::PersistError),
     /// Vhost-user error: {0}
     VhostUser(VhostUserError),
     /// Vhost error: {0}

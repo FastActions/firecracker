@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -602,18 +603,30 @@ impl KvmVm {
         mem_file_path: &Path,
         snapshot_type: SnapshotType,
         sync_snapshot_files: bool,
+        private: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
         // Need to check this here, as we create the file in the line below
         let file_existed = mem_file_path.exists();
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        if private {
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(mem_file_path)
             .map_err(|err| MemoryBackingFile("open", err))?;
+
+        // The mode above only applies to a file this call creates. `create_snapshot` checks an
+        // existing file before it writes anything; this covers the file opened here.
+        if private
+            && let Some(exposure) = crate::persist::memory_file_exposure(&file)
+                .map_err(|err| MemoryBackingFile("get_metadata", err))?
+        {
+            return Err(MemoryBackingFileNotPrivate(exposure));
+        }
 
         // Determine what size our total memory area is.
         let mem_size_mib = mem_size_mib(self.guest_memory());
@@ -1169,6 +1182,44 @@ pub(crate) mod tests {
         assert!(vm.common.interrupts.lock().unwrap().is_empty());
         let gsis_after = vm.resource_allocator().allocate_gsi_msi(1).unwrap();
         assert_eq!(gsis_before, gsis_after);
+    }
+
+    #[test]
+    fn test_snapshot_memory_to_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let vm = setup_vm_with_memory(mib_to_bytes(1));
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        // A file the snapshot creates is readable by its owner only.
+        let created = dir.as_path().join("created");
+        vm.snapshot_memory_to_file(&created, SnapshotType::Full, false, true)
+            .unwrap();
+        assert_eq!(mode(&created), 0o600);
+
+        // An existing file that group or others can access is rejected and left as it was.
+        let exposed = dir.as_path().join("exposed");
+        std::fs::write(&exposed, b"").unwrap();
+        std::fs::set_permissions(&exposed, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let err = vm
+            .snapshot_memory_to_file(&exposed, SnapshotType::Full, false, true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateSnapshotError::MemoryBackingFileNotPrivate(
+                    crate::persist::MemoryFileExposure::Mode(0o040)
+                )
+            ),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::metadata(&exposed).unwrap().len(), 0);
+
+        // Without a vhost-user block device the same file is accepted.
+        vm.snapshot_memory_to_file(&exposed, SnapshotType::Full, false, false)
+            .unwrap();
+        assert_eq!(mode(&exposed), 0o640);
     }
 
     #[cfg(target_arch = "x86_64")]

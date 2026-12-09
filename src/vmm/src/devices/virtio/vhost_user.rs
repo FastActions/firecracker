@@ -111,6 +111,11 @@ pub trait VhostUserHandleBackend: Sized {
         unimplemented!()
     }
 
+    /// Stops the vring and returns its base offset in the available vring.
+    fn get_vring_base(&self, _queue_index: usize) -> Result<u32, vhost::Error> {
+        unimplemented!()
+    }
+
     /// Set the event file descriptor to signal when buffers are used.
     /// Bits (0-7) of the payload contain the vring index. Bit 8 is the invalid FD flag. This flag
     /// is set when there is no file descriptor in the ancillary data. This signals that polling
@@ -209,6 +214,10 @@ impl VhostUserHandleBackend for Frontend {
     /// Sets the base offset in the available vring.
     fn set_vring_base(&self, queue_index: usize, base: u16) -> Result<(), vhost::Error> {
         <Frontend as VhostBackend>::set_vring_base(self, queue_index, base)
+    }
+
+    fn get_vring_base(&self, queue_index: usize) -> Result<u32, vhost::Error> {
+        <Frontend as VhostBackend>::get_vring_base(self, queue_index)
     }
 
     /// Set the event file descriptor to signal when buffers are used.
@@ -399,6 +408,7 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
         mem: &GuestMemoryMmap,
         queues: &[(usize, &Queue, &EventFd)],
         interrupt: Arc<dyn VirtioInterrupt>,
+        from_saved_base: bool,
     ) -> Result<(), VhostUserError> {
         // Provide the memory table to the backend.
         self.update_mem_table(mem)?;
@@ -434,7 +444,14 @@ impl<T: VhostUserHandleBackend> VhostUserHandleImpl<T> {
                 .set_vring_addr(*queue_index, &config_data)
                 .map_err(VhostUserError::VhostUserSetVringAddr)?;
             self.vu
-                .set_vring_base(*queue_index, queue.avail_ring_idx_get())
+                .set_vring_base(
+                    *queue_index,
+                    if from_saved_base {
+                        queue.next_avail.0
+                    } else {
+                        queue.avail_ring_idx_get()
+                    },
+                )
                 .map_err(VhostUserError::VhostUserSetVringBase)?;
 
             // No matter the queue, we set irq_evt for signaling the guest that buffers were
@@ -471,6 +488,7 @@ pub(crate) mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
 
     use std::fs::File;
+    use std::sync::{Condvar, Mutex};
 
     use vmm_sys_util::tempfile::TempFile;
 
@@ -495,6 +513,164 @@ pub(crate) mod tests {
             .collect(),
         )
         .unwrap()
+    }
+
+    /// The vhost-user state [`FakeBackend`] holds, shared by every connection.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeBackendState {
+        /// Virtio features offered to the frontend.
+        pub features: u64,
+        /// Device config space returned for `GET_CONFIG`.
+        pub config: Vec<u8>,
+        /// Where the ring stands: the last `SET_VRING_BASE`, returned for
+        /// `GET_VRING_BASE`. A test moves it to stand for served requests.
+        pub vring_base: u16,
+        /// Every base received with `SET_VRING_BASE`, over all connections.
+        pub bases_set: Vec<u16>,
+        /// Number of `GET_VRING_BASE` requests, each of which stops the ring.
+        pub ring_stops: usize,
+        /// Number of `SET_VRING_ENABLE` requests that enabled the ring.
+        pub ring_starts: usize,
+    }
+
+    /// A vhost-user backend for a real [`Frontend`]: it answers the requests
+    /// a block device sends and records the ring state it is given. It serves
+    /// no I/O. Every connection to its socket shares one state, as a restored
+    /// device reconnects to the backend the saved one used.
+    #[derive(Debug)]
+    pub(crate) struct FakeBackend {
+        _dir: vmm_sys_util::tempdir::TempDir,
+        pub socket: String,
+        state: Arc<(Mutex<FakeBackendState>, Condvar)>,
+    }
+
+    impl FakeBackend {
+        const GET_FEATURES: u32 = 1;
+        const SET_VRING_BASE: u32 = 10;
+        const GET_VRING_BASE: u32 = 11;
+        const GET_PROTOCOL_FEATURES: u32 = 15;
+        const SET_VRING_ENABLE: u32 = 18;
+        const GET_CONFIG: u32 = 24;
+        /// Header flags of a reply: protocol version 1 and the reply bit.
+        const REPLY_FLAGS: u32 = 0x1 | 0x4;
+        const HEADER_LEN: usize = 12;
+
+        pub(crate) fn new(features: u64) -> Self {
+            let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+            let socket = format!("{}/vhost.sock", dir.as_path().to_str().unwrap());
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let state = Arc::new((
+                Mutex::new(FakeBackendState {
+                    features,
+                    config: vec![0x69; 8],
+                    ..Default::default()
+                }),
+                Condvar::new(),
+            ));
+            let shared = state.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    let shared = shared.clone();
+                    std::thread::spawn(move || Self::serve(stream, &shared));
+                }
+            });
+            Self {
+                _dir: dir,
+                socket,
+                state,
+            }
+        }
+
+        /// Changes the state under its lock.
+        pub(crate) fn update(&self, f: impl FnOnce(&mut FakeBackendState)) {
+            f(&mut self.state.0.lock().unwrap());
+        }
+
+        /// Waits until the requests received so far make `done` true, and
+        /// returns its value. Most requests carry no reply, so the frontend
+        /// returns before the backend has read them.
+        pub(crate) fn wait_for<R>(&self, done: impl Fn(&FakeBackendState) -> Option<R>) -> R {
+            let (lock, changed) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            loop {
+                if let Some(result) = done(&state) {
+                    return result;
+                }
+                let (next, timeout) = changed
+                    .wait_timeout(state, std::time::Duration::from_secs(10))
+                    .unwrap();
+                assert!(!timeout.timed_out(), "fake backend state: {next:?}");
+                state = next;
+            }
+        }
+
+        fn serve(mut stream: UnixStream, shared: &(Mutex<FakeBackendState>, Condvar)) {
+            use std::io::{Read, Write};
+
+            let u32_at =
+                |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+            loop {
+                let mut header = [0u8; Self::HEADER_LEN];
+                if stream.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let request = u32_at(&header, 0);
+                let mut body = vec![0u8; u32_at(&header, 8) as usize];
+                if stream.read_exact(&mut body).is_err() {
+                    return;
+                }
+
+                let mut state = shared.0.lock().unwrap();
+                let reply = match request {
+                    Self::GET_FEATURES => Some(state.features.to_le_bytes().to_vec()),
+                    Self::GET_PROTOCOL_FEATURES => Some(
+                        VhostUserProtocolFeatures::CONFIG
+                            .bits()
+                            .to_le_bytes()
+                            .to_vec(),
+                    ),
+                    Self::GET_CONFIG => {
+                        // Offset, size and flags, then the config space.
+                        let len = (body.len() - 12).min(state.config.len());
+                        body[12..12 + len].copy_from_slice(&state.config[..len]);
+                        Some(body)
+                    }
+                    Self::SET_VRING_BASE => {
+                        // Ring index, then the base.
+                        state.vring_base = u16::try_from(u32_at(&body, 4)).unwrap();
+                        let base = state.vring_base;
+                        state.bases_set.push(base);
+                        None
+                    }
+                    Self::GET_VRING_BASE => {
+                        state.ring_stops += 1;
+                        body[4..8].copy_from_slice(&u32::from(state.vring_base).to_le_bytes());
+                        Some(body)
+                    }
+                    Self::SET_VRING_ENABLE => {
+                        if u32_at(&body, 4) == 1 {
+                            state.ring_starts += 1;
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                drop(state);
+                shared.1.notify_all();
+
+                if let Some(reply) = reply {
+                    let mut message = Vec::with_capacity(Self::HEADER_LEN + reply.len());
+                    message.extend_from_slice(&request.to_le_bytes());
+                    message.extend_from_slice(&Self::REPLY_FLAGS.to_le_bytes());
+                    message.extend_from_slice(&u32::try_from(reply.len()).unwrap().to_le_bytes());
+                    message.extend_from_slice(&reply);
+                    if stream.write_all(&message).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -918,7 +1094,7 @@ pub(crate) mod tests {
         let queues = [(0, &queue, &event_fd)];
 
         let interrupt = default_interrupt();
-        vuh.setup_backend(&guest_memory, &queues, interrupt.clone())
+        vuh.setup_backend(&guest_memory, &queues, interrupt.clone(), false)
             .unwrap();
 
         // VhostUserHandleImpl should correctly send memory and queues information to

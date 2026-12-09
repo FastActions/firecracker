@@ -137,7 +137,7 @@ use crate::devices::virtio::balloon::{
 };
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
-use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::device::{VirtioDeviceId, VirtioDeviceType};
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
@@ -433,30 +433,18 @@ impl Vmm {
         }
     }
 
-    /// Check if the VM has any devices without snapshot support
-    pub fn check_unsnapshottable_devices(&self) -> Result<(), MicrovmStateError> {
-        let mut tuples = Vec::new();
+    /// Whether any block device is served by a vhost-user backend.
+    pub fn has_vhost_user_block(&self) -> bool {
+        let mut found = false;
         self.device_manager
             .for_each_virtio_device(|device_type, device| {
                 if let VirtioDeviceType::Block = device_type
                     && let Some(b) = device.as_any().downcast_ref::<Block>()
-                    && b.is_vhost_user()
                 {
-                    tuples.push(("vhost-user-block", b.id().to_owned()));
+                    found |= b.is_vhost_user();
                 }
             });
-        if tuples.is_empty() {
-            Ok(())
-        } else {
-            let msg = tuples
-                .iter()
-                .map(|(t, id)| format!("{t}(id: {id})"))
-                .collect::<Vec<_>>()
-                .join(",");
-            Err(MicrovmStateError::NotAllowed(format!(
-                "Devices without snapshot support are present: {msg}"
-            )))
-        }
+        found
     }
 
     /// Sends a resume command to the vCPUs.
@@ -498,8 +486,6 @@ impl Vmm {
 
     /// Saves the state of a paused Microvm.
     pub fn save_state(&mut self, vm_info: &VmInfo) -> Result<MicrovmState, MicrovmStateError> {
-        self.check_unsnapshottable_devices()?;
-
         // We need to save device state before saving KVM state.
         // Some devices, (at the time of writing this comment block device with async engine)
         // might modify the VirtIO transport and send an interrupt to the guest. If we save KVM

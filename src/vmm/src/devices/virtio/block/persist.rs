@@ -18,7 +18,7 @@ impl BlockState {
     pub fn is_activated(&self) -> bool {
         match self {
             BlockState::Virtio(virtio_block_state) => virtio_block_state.virtio_state.activated,
-            BlockState::VhostUser(_) => false,
+            BlockState::VhostUser(s) => s.virtio_state.activated,
         }
     }
 }

@@ -966,6 +966,7 @@ pub fn snapshot_file(
     regions: impl Iterator<Item = (GuestAddress, usize)>,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
+    shared: bool,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
     let regions: Vec<_> = regions.collect();
     let memory_size = regions
@@ -982,7 +983,11 @@ pub fn snapshot_file(
 
     create(
         regions.into_iter(),
-        libc::MAP_PRIVATE,
+        if shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        },
         Some(file),
         track_dirty_pages,
         huge_pages.madvise_flags(),
@@ -1323,12 +1328,42 @@ mod tests {
                 regions.into_iter(),
                 dirty_page_tracking,
                 HugePageConfig::None,
+                false,
             )
             .unwrap();
             assert_eq!(guest_regions.len(), 1);
             guest_regions.iter().for_each(|region| {
                 assert_eq!(region.bitmap().is_some(), dirty_page_tracking);
             });
+        }
+    }
+
+    #[test]
+    fn test_snapshot_file_shared_writes_reach_the_file() {
+        // A vhost-user backend maps the same file, so it sees guest writes
+        // only if the VMM's mapping is shared.
+        for shared in [true, false] {
+            let page_size = 0x1000;
+            let mut file = TempFile::new().unwrap().into_file();
+            file.write_all(&vec![0x42u8; page_size]).unwrap();
+
+            let regions = vec![(GuestAddress(0), page_size)];
+            let guest_regions = snapshot_file(
+                file.try_clone().unwrap(),
+                regions.into_iter(),
+                false,
+                HugePageConfig::None,
+                shared,
+            )
+            .unwrap();
+            let region = &guest_regions[0];
+            let start = MemoryRegionAddress(0);
+            assert_eq!(region.read_obj::<u8>(start).unwrap(), 0x42);
+            region.write_obj(0x17u8, start).unwrap();
+
+            let mut in_file = [0u8; 1];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut in_file, 0).unwrap();
+            assert_eq!(in_file[0], if shared { 0x17 } else { 0x42 });
         }
     }
 
@@ -1345,8 +1380,14 @@ mod tests {
             (GuestAddress(0x10000), page_size),
             (GuestAddress(0x20000), page_size),
         ];
-        let guest_regions =
-            snapshot_file(file, regions.into_iter(), false, HugePageConfig::None).unwrap();
+        let guest_regions = snapshot_file(
+            file,
+            regions.into_iter(),
+            false,
+            HugePageConfig::None,
+            false,
+        )
+        .unwrap();
         assert_eq!(guest_regions.len(), 3);
     }
 
@@ -1358,7 +1399,13 @@ mod tests {
         file.write_all(&vec![0x42u8; page_size]).unwrap();
 
         let regions = vec![(GuestAddress(0), 2 * page_size)];
-        let result = snapshot_file(file, regions.into_iter(), false, HugePageConfig::None);
+        let result = snapshot_file(
+            file,
+            regions.into_iter(),
+            false,
+            HugePageConfig::None,
+            false,
+        );
         assert!(matches!(result.unwrap_err(), MemoryError::OffsetTooLarge));
     }
 
@@ -1564,6 +1611,7 @@ mod tests {
                 memory_state.regions(),
                 false,
                 HugePageConfig::None,
+                false,
             )
             .unwrap(),
         );
@@ -1631,7 +1679,14 @@ mod tests {
 
         // We can restore from this because this is the first dirty dump.
         let restored_guest_memory = into_region_ext(
-            snapshot_file(file, memory_state.regions(), false, HugePageConfig::None).unwrap(),
+            snapshot_file(
+                file,
+                memory_state.regions(),
+                false,
+                HugePageConfig::None,
+                false,
+            )
+            .unwrap(),
         );
 
         // Check that the region contents are the same.
@@ -1857,6 +1912,7 @@ mod tests {
                 std::iter::once((GuestAddress(0), 2 * page_size)),
                 false,
                 HugePageConfig::None,
+                false,
             )
             .unwrap(),
         );
